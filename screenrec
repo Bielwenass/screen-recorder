@@ -1,0 +1,773 @@
+#!/usr/bin/python3
+"""screenrec: a minimal screen recorder for GNOME on Wayland.
+
+Records the screen (through the xdg-desktop-portal ScreenCast API), the default
+microphone and the system audio into a single MP4 file.
+
+Run it once to start recording; run it again, or press Ctrl+C, to stop. Run it
+with --gui to start and stop recordings from a small window instead.
+"""
+import argparse
+import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst  # noqa: E402
+
+# GTK takes a moment to load and connects to the display, so only gui() loads it.
+Adw = Gtk = None
+
+PORTAL = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+SCREENCAST = "org.freedesktop.portal.ScreenCast"
+WINDOW_SOURCE = 2  # a stream's source_type when it's a window rather than a monitor
+
+APP_ID = "local.screenrec"
+PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "screenrec.pid"
+TOKEN_FILE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "screenrec" / "restore-token"
+SETTINGS_FILE = TOKEN_FILE.parent / "settings.json"
+
+# x264's lookahead holds frames back for a while; the audio branch has to buffer
+# at least that long or the muxer stalls it and the audio drops out.
+QUEUE = "queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000"
+
+# The choices the window offers, as (label, value).
+SIZES = [("Full size", None), ("1080p", 1080), ("720p", 720)]
+RATES = [("30 fps", 30), ("60 fps", 60)]
+
+# Portal request and session tokens must not repeat within a process, and the
+# window makes many recordings in one.
+TOKENS = itertools.count(1)
+
+
+class Cancelled(Exception):
+    pass
+
+
+class ScreenCast:
+    """Just enough of the xdg-desktop-portal ScreenCast interface to grab one stream."""
+
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self.session = None
+        self.closed_subscription = None
+
+    def _property(self, name):
+        reply = self.bus.call_sync(PORTAL, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get",
+                                   GLib.Variant("(ss)", (SCREENCAST, name)), None, 0, -1, None)
+        return reply.unpack()[0]
+
+    def _request(self, method, signature, *args, options=None):
+        """Call a portal method and wait for the Response signal on its Request object."""
+        token = f"screenrec_{os.getpid()}_{next(TOKENS)}"
+        path = f"{PORTAL_PATH}/request/{self.sender}/{token}"
+        loop = GLib.MainLoop()
+        reply = []
+
+        def on_response(_bus, _sender, _path, _iface, _signal, params):
+            reply.extend(params.unpack())
+            loop.quit()
+
+        # Subscribe before calling, so a quick response can't slip past us.
+        sub = self.bus.signal_subscribe(PORTAL, "org.freedesktop.portal.Request", "Response", path,
+                                        None, Gio.DBusSignalFlags.NONE, on_response)
+        try:
+            options = {**(options or {}), "handle_token": GLib.Variant("s", token)}
+            self.bus.call_sync(PORTAL, PORTAL_PATH, SCREENCAST, method,
+                               GLib.Variant(signature, (*args, options)), None, 0, -1, None)
+            loop.run()
+        finally:
+            self.bus.signal_unsubscribe(sub)
+
+        code, results = reply
+        if code == 1:
+            raise Cancelled()
+        if code != 0:
+            raise RuntimeError(f"screen-cast portal: {method} failed (response {code})")
+        return results
+
+    def start(self, forget=False):
+        """Let the user pick a screen or window (or reuse the last pick); return
+        (fd, node id, source type)."""
+        self.session = self._request("CreateSession", "(a{sv})", options={
+            "session_handle_token": GLib.Variant("s", f"screenrec_{os.getpid()}_{next(TOKENS)}"),
+        })["session_handle"]
+
+        options = {
+            "types": GLib.Variant("u", 1 | 2),  # monitors and windows
+            "multiple": GLib.Variant("b", False),
+        }
+        if self._property("AvailableCursorModes") & 2:
+            options["cursor_mode"] = GLib.Variant("u", 2)  # draw the pointer into the video
+        if self._property("version") >= 4:
+            options["persist_mode"] = GLib.Variant("u", 2)  # remember the pick until revoked
+            if TOKEN_FILE.exists() and not forget:
+                options["restore_token"] = GLib.Variant("s", TOKEN_FILE.read_text().strip())
+        self._request("SelectSources", "(oa{sv})", self.session, options=options)
+
+        results = self._request("Start", "(osa{sv})", self.session, "")
+        if "restore_token" in results:
+            TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+            TOKEN_FILE.write_text(results["restore_token"])
+        node_id, props = results["streams"][0]
+
+        reply, fds = self.bus.call_with_unix_fd_list_sync(
+            PORTAL, PORTAL_PATH, SCREENCAST, "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (self.session, {})), GLib.VariantType("(h)"), 0, -1, None, None)
+        return fds.get(reply.unpack()[0]), node_id, props.get("source_type")
+
+    def on_closed(self, callback):
+        """Call `callback` if the session ends from outside, e.g. GNOME stops the share."""
+        self.closed_subscription = self.bus.signal_subscribe(
+            PORTAL, "org.freedesktop.portal.Session", "Closed", self.session,
+            None, Gio.DBusSignalFlags.NONE, lambda *_: callback())
+
+    def close(self):
+        if self.closed_subscription is not None:
+            self.bus.signal_unsubscribe(self.closed_subscription)
+            self.closed_subscription = None
+        if self.session:
+            try:
+                self.bus.call_sync(PORTAL, self.session, "org.freedesktop.portal.Session", "Close",
+                                   None, None, 0, -1, None)
+            except GLib.Error:
+                pass  # already closed
+
+
+def screen_source(fd, node_id, fps):
+    # keepalive-time repeats the last frame while the screen is static; GNOME only
+    # sends frames when something changes.
+    return (f"pipewiresrc fd={fd} path={node_id} do-timestamp=true always-copy=true"
+            f" keepalive-time={1000 // fps}")
+
+
+def build_pipeline(video_source, output, fps, audio_sources, max_height=None):
+    # max-duplication-time stops videorate from filling a timestamp jump with
+    # an endless run of duplicate frames.
+    parts = [
+        f"{video_source} ! videorate name=rate max-duplication-time=1000000000 ! video/x-raw,framerate={fps}/1"
+        f" ! videoconvert ! videoscale ! capsfilter name=size ! {QUEUE}"
+        f" ! x264enc speed-preset=veryfast pass=qual quantizer=23 key-int-max={fps * 2}"
+        f" ! video/x-h264,profile=high ! h264parse ! {QUEUE} ! mux.",
+        "matroskamux name=mux ! filesink name=file",
+    ]
+    if audio_sources:
+        parts.append(f"audiomixer name=mix ! audioconvert ! audio/x-raw,channels=2"
+                     f" ! voaacenc bitrate=192000 ! {QUEUE} ! mux.")
+        parts += [f'pulsesrc device="{source}" ! audioconvert ! audioresample'
+                  f" ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! {QUEUE} ! mix."
+                  for source in audio_sources]
+    pipeline = Gst.parse_launch(" ".join(parts))
+    pipeline.get_by_name("file").set_property("location", str(output))
+    # Otherwise the pipeline may pick pipewiresrc's clock, which runs fast for video
+    # streams: timestamps race ahead of real time and the recording fills up with
+    # duplicated frames and silence.
+    pipeline.use_clock(Gst.SystemClock.obtain())
+
+    # Lock the output to the first frame's size (scaled down to max_height if given),
+    # rounded down to even numbers since H.264 needs that. If a recorded window is
+    # resized later, it gets letterboxed.
+    size = pipeline.get_by_name("size")
+
+    def lock_size(_pad, info):
+        event = info.get_event()
+        if event.type != Gst.EventType.CAPS:
+            return Gst.PadProbeReturn.OK
+        caps = event.parse_caps().get_structure(0)
+        width, height = caps.get_int("width")[1], caps.get_int("height")[1]
+        if max_height and height > max_height:
+            width, height = width * max_height // height, max_height
+        size.set_property("caps", Gst.Caps.from_string(
+            f"video/x-raw,format=I420,pixel-aspect-ratio=1/1,width={width & ~1},height={height & ~1}"))
+        return Gst.PadProbeReturn.REMOVE
+
+    pipeline.get_by_name("rate").get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, lock_size)
+    return pipeline
+
+
+class Recording:
+    """One recording, from picking what to record to the finished file.
+
+    select() lets the user pick a screen or window, start() starts recording and
+    stop() asks it to stop. Once it has, `on_stopped` is called from the main loop;
+    then finish() turns what was recorded into the output file."""
+
+    def __init__(self, output, fps, height, sources, on_stopped):
+        self.output = output
+        # Record to Matroska, which stays playable even if we crash, and remux to MP4 at the end.
+        self.raw = output.with_suffix(".mkv")
+        self.fps, self.height, self.sources = fps, height, sources
+        self.on_stopped = on_stopped
+        self.errors = []
+        self.stopping = self.stopped = self.clean = False
+        output.parent.mkdir(parents=True, exist_ok=True)
+
+    def select(self, forget=False):
+        """Set up the screen cast, asking which screen or window to record unless
+        there's a remembered pick (or `forget` is set). Raises Cancelled if the user
+        cancels."""
+        self.cast = ScreenCast()
+        try:
+            self.fd, self.node_id, self.source_type = self.cast.start(forget)
+        except (Cancelled, GLib.Error, RuntimeError):
+            self.cast.close()
+            raise
+
+    def start(self):
+        try:
+            self.pipeline = build_pipeline(screen_source(self.fd, self.node_id, self.fps), self.raw, self.fps,
+                                           self.sources, self.height)
+        except GLib.Error:
+            self.cast.close()
+            os.close(self.fd)
+            raise
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self._on_message)
+        self.cast.on_closed(self.stop)
+        self.pipeline.set_state(Gst.State.PLAYING)
+        PID_FILE.write_text(str(os.getpid()))
+
+    def stop(self):
+        if self.stopped:
+            return
+        if self.stopping:  # asked twice: stop waiting for the file to be finished cleanly
+            self._stopped()
+            return
+        self.stopping = True
+        # send_event() blocks until every source thread notices the EOS, so keep it
+        # off the main loop; that way the timeout and a second stop() still work.
+        threading.Thread(target=self.pipeline.send_event, args=(Gst.Event.new_eos(),), daemon=True).start()
+        GLib.timeout_add_seconds(5, self._stopped)  # don't hang if EOS never makes it through
+
+    def _on_message(self, _bus, msg):
+        if self.stopped:
+            return
+        if msg.type == Gst.MessageType.EOS:
+            self.clean = True
+            self._stopped()
+        elif msg.type == Gst.MessageType.ERROR:
+            self.errors.append(msg.parse_error()[0].message)
+            self._stopped()
+
+    def _stopped(self):
+        if not self.stopped:
+            self.stopped = True
+            self.on_stopped()
+        return GLib.SOURCE_REMOVE
+
+    def finish(self):
+        """Shut the recording down and turn it into the output file. This can take a
+        while, so the window calls it off the main thread. Returns the saved file, or
+        None if nothing was recorded."""
+        self.pipeline.get_bus().remove_signal_watch()
+        self.pipeline.set_state(Gst.State.NULL)
+        PID_FILE.unlink(missing_ok=True)
+        self.cast.close()
+        os.close(self.fd)  # pipewiresrc only used a duplicate of it
+
+        if not self.raw.exists() or self.raw.stat().st_size == 0:
+            self.raw.unlink(missing_ok=True)
+            return None
+        if self.raw == self.output:
+            return self.output
+        try:
+            # Own session, so a Ctrl+C in the terminal doesn't interrupt it halfway.
+            remuxed = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(self.raw), "-c", "copy",
+                                      "-movflags", "+faststart", str(self.output)],
+                                     start_new_session=True).returncode == 0
+        except OSError:
+            remuxed = False
+        if remuxed:
+            self.raw.unlink()
+            return self.output
+        print("Couldn't convert to MP4; kept the MKV.", file=sys.stderr)
+        self.output.unlink(missing_ok=True)
+        return self.raw
+
+
+def running_recorder():
+    """PID of a recording already in progress, if any."""
+    try:
+        pid = int(PID_FILE.read_text())
+        if b"screenrec" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def pactl(*args):
+    try:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def audio_devices():
+    """Look up what to record right now: the default microphone and the monitor of
+    the default output. Returns a (PulseAudio source name, description) pair for
+    each, or None where there's no such device."""
+    mic = pactl("get-default-source")
+    if mic and mic.endswith(".monitor"):  # a monitor here means there's no real mic
+        mic = None
+    # Not the @DEFAULT_MONITOR@ alias: PipeWire can resolve that to the microphone.
+    sink = pactl("get-default-sink")
+    monitor = f"{sink}.monitor" if sink else None
+
+    try:
+        names = {s["name"]: s["description"] for s in json.loads(pactl("-f", "json", "list", "sources"))}
+    except (TypeError, ValueError, KeyError):
+        names = {}
+    return [(source, names.get(source, source)) if source else None for source in (mic, monitor)]
+
+
+def audio_sources(mic, system_audio):
+    """The sources to record from the command line, printing which devices they are."""
+    mic_device, system_device = audio_devices()
+    sources = []
+    for wanted, device, label, missing in (
+            (mic, mic_device, "Microphone", "No microphone found; recording without it."),
+            (system_audio, system_device, "System audio", "No audio output found; recording without system audio.")):
+        if not wanted:
+            continue
+        if device:
+            print(f"{label}: {device[1]}")
+            sources.append(device[0])
+        else:
+            print(missing, file=sys.stderr)
+    return sources
+
+
+def notify(summary, body=""):
+    try:
+        Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify",
+            GLib.Variant("(susssasa{sv}i)", ("screenrec", 0, "media-record", summary, body, [], {}, -1)),
+            None, 0, -1, None)
+    except GLib.Error:
+        pass
+
+
+def default_output():
+    videos = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS) or Path.home() / "Videos"
+    return Path(videos) / "Screencasts" / f"screenrec-{datetime.now():%Y-%m-%d_%H-%M-%S}.mp4"
+
+
+def load_settings():
+    settings = {"mic": True, "system_audio": True, "height": None, "fps": 30}
+    try:
+        settings.update(json.loads(SETTINGS_FILE.read_text()))
+    except (OSError, TypeError, ValueError):
+        pass
+    return settings
+
+
+class RecorderWindow:
+    """The window: what to record and a Start button, then a timer and a Stop button."""
+
+    def __init__(self, app):
+        self.state = "idle"  # or "selecting" a screen or window, "recording", "saving"
+        self.recording = None
+        self.started = 0
+        self.forget = False  # ask for a screen or window again next time, like --pick
+        self.closing = False  # close the window once the recording is saved
+        self.last = None  # the last saved recording
+        settings = load_settings()
+
+        audio = Adw.PreferencesGroup(title="Audio")
+        self.mic_row, self.mic = self.switch_row(audio, "Microphone", settings["mic"])
+        self.system_row, self.system_audio = self.switch_row(audio, "System audio", settings["system_audio"])
+
+        video = Adw.PreferencesGroup(title="Video")
+        self.size = self.combo_row(video, "Resolution", SIZES, settings["height"])
+        self.rate = self.combo_row(video, "Frame rate", RATES, settings["fps"])
+        self.source_row = Adw.ActionRow(title="Screen or window")
+        self.change = Gtk.Button(label="Change", valign=Gtk.Align.CENTER)
+        self.change.connect("clicked", self.on_change)
+        self.source_row.add_suffix(self.change)
+        video.add(self.source_row)
+
+        self.start_button = Gtk.Button(
+            child=Adw.ButtonContent(icon_name="media-record-symbolic", label="Start Recording"),
+            halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
+        self.start_button.connect("clicked", self.on_start)
+
+        setup = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
+                        margin_top=12, margin_bottom=24, margin_start=12, margin_end=12)
+        for widget in (audio, video, self.start_button):
+            setup.append(widget)
+
+        self.clock = Gtk.Label(css_classes=["title-1", "numeric"])
+        self.dot = Gtk.Image(icon_name="media-record-symbolic", css_classes=["error"])
+        self.spinner = Gtk.Spinner()
+        self.status = Gtk.Label()
+        status = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        for widget in (self.dot, self.spinner, self.status):
+            status.append(widget)
+        self.stop_button = Gtk.Button(
+            child=Adw.ButtonContent(icon_name="media-playback-stop-symbolic", label="Stop Recording"),
+            halign=Gtk.Align.CENTER, margin_top=12, css_classes=["pill", "destructive-action"])
+        self.stop_button.connect("clicked", lambda _button: self.stop())
+        running = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER)
+        for widget in (self.clock, status, self.stop_button):
+            running.append(widget)
+
+        self.pages = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.pages.add_named(Adw.Clamp(child=setup, maximum_size=480), "setup")
+        self.pages.add_named(running, "recording")
+        self.toasts = Adw.ToastOverlay(child=self.pages)
+        folder = Gtk.Button(icon_name="folder-videos-symbolic", tooltip_text="Show Recordings")
+        folder.connect("clicked", self.on_show)
+        header = Adw.HeaderBar(css_classes=["flat"])
+        header.pack_start(folder)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(header)
+        content.append(self.toasts)
+
+        self.window = Adw.ApplicationWindow(application=app, title="Screen Recorder", default_width=400,
+                                            content=content)
+        self.window.connect("close-request", self.on_close_request)
+        # Pick up a different default mic or output whenever the window comes back to the front.
+        self.window.connect("notify::is-active", lambda *_: self.window.is_active() and self.refresh())
+        self.show_state("idle")
+        self.refresh()
+
+    def switch_row(self, group, title, active):
+        switch = Gtk.Switch(active=active, valign=Gtk.Align.CENTER)
+        switch.connect("notify::active", self.save_settings)
+        row = Adw.ActionRow(title=title, activatable_widget=switch, use_markup=False)
+        row.add_suffix(switch)
+        group.add(row)
+        return row, switch
+
+    def combo_row(self, group, title, choices, value):
+        values = [value for _label, value in choices]
+        row = Adw.ComboRow(title=title, model=Gtk.StringList.new([label for label, _value in choices]))
+        row.set_selected(values.index(value) if value in values else 0)
+        row.connect("notify::selected", self.save_settings)
+        group.add(row)
+        return row
+
+    def save_settings(self, *_):
+        settings = {"mic": self.mic.get_active(), "system_audio": self.system_audio.get_active(),
+                    "height": SIZES[self.size.get_selected()][1], "fps": RATES[self.rate.get_selected()][1]}
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(settings))
+        except OSError:
+            pass
+
+    def refresh(self):
+        """Show which devices, and which screen or window, a recording would use."""
+        if self.state != "idle":
+            return
+        mic, system_audio = audio_devices()
+        self.mic_row.set_subtitle(mic[1] if mic else "No microphone found")
+        self.system_row.set_subtitle(system_audio[1] if system_audio else "No audio output found")
+        remembered = TOKEN_FILE.exists() and not self.forget
+        self.source_row.set_subtitle("Same as last time" if remembered else "You'll choose when recording starts")
+        self.change.set_sensitive(remembered)
+
+    def show_state(self, state):
+        self.state = state
+        self.pages.set_visible_child_name("setup" if state in ("idle", "selecting") else "recording")
+        self.start_button.set_sensitive(state == "idle")
+        self.stop_button.set_sensitive(state == "recording")
+        self.dot.set_visible(state == "recording")
+        self.spinner.set_visible(state == "saving")
+        self.spinner.set_spinning(state == "saving")
+        self.status.set_label("Saving…" if state == "saving" else "Recording")
+
+    def tell(self, summary, body="", button=None):
+        """Say something in the window if it's in front, or else in a notification.
+        `button` is a (label, callback) pair to put a button on the in-window message,
+        which then leaves out `body`: there's no room for both."""
+        if self.window.is_active():
+            text = f"{summary}: {body}" if body and not button else summary
+            toast = Adw.Toast(title=GLib.markup_escape_text(text))
+            if button:
+                toast.set_button_label(button[0])
+                toast.connect("button-clicked", lambda _toast: button[1]())
+            self.toasts.add_toast(toast)
+        else:
+            notify(summary, body)
+
+    def on_change(self, _button):
+        self.forget = True
+        self.refresh()
+
+    def on_start(self, _button):
+        if running_recorder():
+            self.tell("Already recording", "run screenrec to stop the other recording first")
+            return
+        mic, system_audio = audio_devices()
+        sources = [device[0] for device, switch in ((mic, self.mic), (system_audio, self.system_audio))
+                   if device and switch.get_active()]
+        self.recording = Recording(default_output(), RATES[self.rate.get_selected()][1],
+                                   SIZES[self.size.get_selected()][1], sources, self.on_stopped)
+        self.show_state("selecting")
+        try:
+            self.recording.select(self.forget)  # GNOME may ask which screen or window
+        except Cancelled:
+            self.recording = None
+            self.show_state("idle")
+            return
+        except (GLib.Error, RuntimeError) as error:
+            self.recording = None
+            self.show_state("idle")
+            self.tell("Couldn't start recording", getattr(error, "message", str(error)))
+            return
+        self.forget = False
+        if self.recording.source_type == WINDOW_SOURCE:
+            self.begin()
+        else:
+            # Get out of the shot before recording the whole screen.
+            self.window.minimize()
+            GLib.timeout_add(500, self.begin)
+
+    def begin(self):
+        try:
+            self.recording.start()
+        except GLib.Error as error:
+            self.recording = None
+            self.show_state("idle")
+            self.tell("Couldn't start recording", error.message)
+            return GLib.SOURCE_REMOVE
+        self.started = GLib.get_monotonic_time()
+        self.show_state("recording")
+        self.tick()
+        GLib.timeout_add(500, self.tick)
+        return GLib.SOURCE_REMOVE
+
+    def tick(self):
+        minutes, seconds = divmod((GLib.get_monotonic_time() - self.started) // 1_000_000, 60)
+        hours, minutes = divmod(minutes, 60)
+        self.clock.set_label(f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes:02}:{seconds:02}")
+        return self.state == "recording"
+
+    def stop(self):
+        """Stop recording. Asking again while it's stopping stops waiting for the file
+        to be finished cleanly, like a second Ctrl+C."""
+        if self.state in ("recording", "saving"):
+            self.recording.stop()
+            self.show_state("saving")
+
+    def on_stopped(self):
+        self.show_state("saving")
+        threading.Thread(target=self.save, args=(self.recording,)).start()
+
+    def save(self, recording):
+        saved = None
+        try:
+            saved = recording.finish()
+        finally:
+            GLib.idle_add(self.on_saved, recording, saved)
+
+    def on_saved(self, recording, saved):
+        self.recording = None
+        self.show_state("idle")
+        self.refresh()
+        for error in recording.errors:
+            print(f"Error: {error}", file=sys.stderr)
+        if saved:
+            self.last = saved
+            if recording.errors:
+                self.tell("Recording stopped by an error", recording.errors[0])
+            else:
+                self.tell("Recording saved", str(saved), ("Play", self.play))
+        else:
+            self.tell("Recording failed", recording.errors[0] if recording.errors else "")
+        if self.closing:
+            self.window.close()
+        return GLib.SOURCE_REMOVE
+
+    def play(self):
+        try:
+            Gio.AppInfo.launch_default_for_uri(self.last.as_uri(), None)
+        except GLib.Error as error:
+            self.tell("Couldn't play the recording", error.message)
+
+    def on_show(self, _button):
+        """Open the recordings folder in Files, with the last recording selected."""
+        if self.last:
+            method, uri = "ShowItems", self.last.as_uri()
+        else:
+            folder = default_output().parent
+            folder.mkdir(parents=True, exist_ok=True)
+            method, uri = "ShowFolders", folder.as_uri()
+
+        def done(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error as error:
+                self.tell("Couldn't open Files", error.message)
+
+        Gio.bus_get_sync(Gio.BusType.SESSION).call(
+            "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1",
+            method, GLib.Variant("(ass)", ([uri], "")), None, 0, -1, None, done)
+
+    def on_close_request(self, _window):
+        if self.state == "idle":
+            return False
+        if self.state != "selecting":  # save the recording first, then close
+            self.closing = True
+            self.window.set_visible(False)
+            if self.state == "recording":
+                self.stop()
+        return True
+
+    def on_signal(self, signum):
+        if signum == signal.SIGINT and self.state != "idle":  # screenrec was run again
+            self.stop()
+        else:
+            self.window.close()
+        return GLib.SOURCE_CONTINUE
+
+
+def gui():
+    """Open the recorder window, or bring it to the front if it's already open."""
+    global Adw, Gtk
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gtk
+
+    Gst.init(None)
+    app = Adw.Application(application_id=APP_ID)
+    recorder = None
+
+    def activate(app):
+        nonlocal recorder
+        if recorder is None:
+            recorder = RecorderWindow(app)
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, recorder.on_signal, sig)
+        recorder.closing = False  # opened again while saving on the way out: stay open
+        recorder.window.present()
+
+    app.connect("activate", activate)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)  # otherwise PyGObject replaces GLib's handler
+    return app.run([sys.argv[0]])
+
+
+ICON = """\
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <path d="M50 96h28l4 14H46z" fill="#5e5c64"/>
+  <rect x="30" y="106" width="68" height="10" rx="5" fill="#77767b"/>
+  <rect x="8" y="12" width="112" height="88" rx="12" fill="#3d3846"/>
+  <rect x="16" y="20" width="96" height="72" rx="4" fill="#f6f5f4"/>
+  <circle cx="64" cy="56" r="25" fill="#f66151" opacity="0.35"/>
+  <circle cx="64" cy="56" r="19" fill="#e01b24"/>
+</svg>
+"""
+
+DESKTOP_ENTRY = """\
+[Desktop Entry]
+Type=Application
+Name=Screen Recorder
+Comment=Record the screen, microphone and system audio
+Exec="{script}" --gui
+Icon={icon}
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=screencast;screen;capture;video;record;
+StartupNotify=true
+"""
+
+
+def install():
+    """Add Screen Recorder to the app grid."""
+    data = Path(GLib.get_user_data_dir())
+    icon = data / "icons/hicolor/scalable/apps" / f"{APP_ID}.svg"
+    entry = data / "applications" / f"{APP_ID}.desktop"
+    for path, text in ((icon, ICON), (entry, DESKTOP_ENTRY.format(script=Path(__file__).resolve(), icon=icon))):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    print(f"Added Screen Recorder to the app grid: {entry}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Minimal screen recorder for GNOME/Wayland: screen + microphone + system audio. "
+                    "Run once to start recording; run again (or press Ctrl+C) to stop.")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="output file, .mp4 or .mkv (default: ~/Videos/Screencasts/screenrec-<time>.mp4)")
+    parser.add_argument("--fps", type=int, default=30, help="frame rate (default: 30)")
+    parser.add_argument("--height", type=int, metavar="PIXELS",
+                        help="scale the video down to this height, e.g. 720 for 720p (never scales up)")
+    parser.add_argument("--no-mic", action="store_true", help="don't record the microphone")
+    parser.add_argument("--no-system-audio", action="store_true", help="don't record what the computer plays")
+    parser.add_argument("--pick", action="store_true", help="forget the remembered screen/window and ask again")
+    parser.add_argument("--gui", action="store_true",
+                        help="open a window to start and stop recordings from; if a recording is running, "
+                             "stop it instead")
+    parser.add_argument("--install", action="store_true", help="add Screen Recorder to the app grid")
+    args = parser.parse_args()
+
+    if args.install:
+        return install()
+
+    pid = running_recorder()
+    if pid:
+        os.kill(pid, signal.SIGINT)
+        print("Stopping the recording.")
+        return 0
+    if args.gui:
+        return gui()
+
+    Gst.init(None)
+    output = (args.output or default_output()).expanduser().absolute()
+    if not output.suffix:
+        output = output.with_suffix(".mp4")
+    loop = GLib.MainLoop()
+    recording = Recording(output, args.fps, args.height, audio_sources(not args.no_mic, not args.no_system_audio),
+                          on_stopped=loop.quit)
+    try:
+        recording.select(forget=args.pick)
+    except Cancelled:
+        print("Cancelled.", file=sys.stderr)
+        return 1
+    recording.start()
+    print(f"Recording to {output}. Run screenrec again or press Ctrl+C to stop.")
+
+    def stop(*_):
+        if not recording.stopping:
+            print("Stopping (press Ctrl+C again to quit right away).")
+        recording.stop()
+        return GLib.SOURCE_CONTINUE
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)  # otherwise PyGObject replaces GLib's handler
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
+    loop.run()
+    # Nothing dispatches GLib's handler from here on. After a clean EOS, finishing the
+    # file is quick, so a stray extra Ctrl+C shouldn't cut it short; otherwise keep
+    # Ctrl+C able to kill a teardown that hangs.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN if recording.clean else signal.SIG_DFL)
+    saved = recording.finish()
+    for error in recording.errors:
+        print(f"Error: {error}", file=sys.stderr)
+    if not saved:
+        notify("Recording failed", recording.errors[0] if recording.errors else "")
+        return 1
+    print(f"Saved {saved}")
+    notify("Recording saved", str(saved))
+    return 1 if recording.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
